@@ -1,0 +1,16 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      - PORT=3000
+      - DATA_DIR=/data
+      # Optioneel: alleen wie deze code kent kan nieuwe trips aanmaken
+      - CREATE_CODE=${CREATE_CODE:-}
+    volumes:
+      - planner-data:/data
+    expose:
+      - "3000"
+
+volumes:
+  planner-data:

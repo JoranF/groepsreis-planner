@@ -1,0 +1,9 @@
+{
+  "name": "Groepsreis Planner",
+  "short_name": "Groepsreis",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f8fa",
+  "theme_color": "#0e7490",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

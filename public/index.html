@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Groepsreis Planner</title>
+  <meta name="description" content="Plan, vergelijk en regel je groepsvakantie samen.">
+  <meta name="theme-color" content="#0e7490">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a href="/" class="brand" data-link><img src="/icon.svg" alt="" width="28" height="28"> Groepsreis Planner</a>
+    <div id="topbar-right"></div>
+  </header>
+  <main id="app" aria-live="polite"><p class="muted center pad">Laden…</p></main>
+  <div id="toast" role="status" hidden></div>
+  <dialog id="modal"><form method="dialog" id="modal-form"></form></dialog>
+  <script src="/app.js" defer></script>
+</body>
+</html>

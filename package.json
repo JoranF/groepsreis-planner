@@ -1,0 +1,13 @@
+{
+  "name": "groepsreis-planner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Deelbare planner voor groepsvakanties: opties verzamelen, stemmen, budget en checklist.",
+  "main": "server.js",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "license": "MIT"
+}
