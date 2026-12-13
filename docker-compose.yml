@@ -7,6 +7,10 @@ services:
       - DATA_DIR=/data
       # Optioneel: alleen wie deze code kent kan nieuwe trips aanmaken
       - CREATE_CODE=${CREATE_CODE:-}
+      # AI: link uitlezen + opties vergelijken (zonder key werkt de rest gewoon)
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - AI_MODEL=${AI_MODEL:-claude-opus-5-5}
+      - AI_DAILY_LIMIT=${AI_DAILY_LIMIT:-60}
     volumes:
       - planner-data:/data
     expose:

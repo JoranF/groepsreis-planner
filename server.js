@@ -6,10 +6,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const ai = require('./ai');
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const CREATE_CODE = process.env.CREATE_CODE || ''; // optioneel: code nodig om een nieuwe trip te maken
+const AI_DAILY_LIMIT = Number(process.env.AI_DAILY_LIMIT || 60); // max AI-acties per trip per dag
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -85,8 +87,13 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 `);
 // eenvoudige migraties voor bestaande databases
-const tripCols = db.prepare('PRAGMA table_info(trips)').all().map((c) => c.name);
-if (!tripCols.includes('budget_excl_flights')) db.exec('ALTER TABLE trips ADD COLUMN budget_excl_flights INTEGER DEFAULT 0');
+function addCols(table, defs) {
+  const have = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  for (const [name, def] of Object.entries(defs)) if (!have.includes(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+}
+addCols('trips', { budget_excl_flights: 'INTEGER DEFAULT 0', wishes: "TEXT DEFAULT ''", ai_comparison: 'TEXT', ai_compared_at: 'TEXT' });
+addCols('options', { image_url: "TEXT DEFAULT ''", ai_summary: "TEXT DEFAULT ''", ai_pros: 'TEXT', ai_cons: 'TEXT', ai_facts: 'TEXT', ai_price_note: "TEXT DEFAULT ''", ai_confidence: "TEXT DEFAULT ''", ai_updated_at: 'TEXT' });
+db.exec(`CREATE TABLE IF NOT EXISTS ai_usage (trip_id TEXT NOT NULL, day TEXT NOT NULL, count INTEGER DEFAULT 0, PRIMARY KEY (trip_id, day))`);
 
 const DEFAULT_CHECKLIST = [
   'Accommodatie kiezen en boeken',
@@ -120,6 +127,7 @@ const safeUrl = (v) => {
     return ['http:', 'https:'].includes(u.protocol) ? u.toString() : '';
   } catch { return ''; }
 };
+const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
 const newId = () => crypto.randomBytes(12).toString('base64url');
 
 function readBody(req) {
@@ -173,6 +181,7 @@ function update(table, id, fields) {
   db.prepare(`UPDATE ${table} SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
     .run(...keys.map((k) => fields[k]), id);
 }
+const parseJson = (s, d) => { try { return s ? JSON.parse(s) : d; } catch { return d; } };
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const pick = (body, map) => {
   const out = {};
@@ -183,13 +192,14 @@ const pick = (body, map) => {
 function fullTrip(id) {
   const trip = getTrip(id);
   const participants = db.prepare('SELECT * FROM participants WHERE trip_id = ? ORDER BY id').all(id);
-  const options = db.prepare('SELECT * FROM options WHERE trip_id = ? ORDER BY id').all(id);
+  const options = db.prepare('SELECT * FROM options WHERE trip_id = ? ORDER BY id').all(id)
+    .map((o) => ({ ...o, ai_pros: parseJson(o.ai_pros, []), ai_cons: parseJson(o.ai_cons, []), ai_facts: parseJson(o.ai_facts, null) }));
   const votes = db.prepare('SELECT v.* FROM votes v JOIN options o ON o.id = v.option_id WHERE o.trip_id = ?').all(id);
   const expenses = db.prepare('SELECT * FROM expenses WHERE trip_id = ? ORDER BY date DESC, id DESC').all(id)
     .map((e) => ({ ...e, split_between: JSON.parse(e.split_between || '[]') }));
   const checklist = db.prepare('SELECT * FROM checklist WHERE trip_id = ? ORDER BY done, position, id').all(id);
   const activity = db.prepare('SELECT * FROM activity WHERE trip_id = ? ORDER BY id DESC LIMIT 30').all(id);
-  return { ...trip, participants, options, votes, expenses, checklist, activity };
+  return { ...trip, ai_comparison: parseJson(trip.ai_comparison, null), participants, options, votes, expenses, checklist, activity };
 }
 
 const optionFields = {
@@ -212,6 +222,7 @@ const tripFields = {
   end_date: (v) => str(v, 20),
   budget_pp: (v) => num(v) ?? 0,
   budget_excl_flights: (v) => (v ? 1 : 0),
+  wishes: (v) => str(v, 2000),
   notes: (v) => str(v, 4000),
 };
 
@@ -223,7 +234,7 @@ const route = (method, pattern, handler) => {
   routes.push({ method, re, keys, handler });
 };
 
-route('GET', '/api/config', () => ({ needsCreateCode: Boolean(CREATE_CODE) }));
+route('GET', '/api/config', () => ({ needsCreateCode: Boolean(CREATE_CODE), aiEnabled: ai.enabled() }));
 route('GET', '/healthz', () => ({ ok: true }));
 
 route('POST', '/api/trips', (p, body) => {
@@ -235,6 +246,7 @@ route('POST', '/api/trips', (p, body) => {
   try {
     db.prepare('INSERT INTO trips (id, name, destination, start_date, end_date, budget_pp, budget_excl_flights, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, fields.name, fields.destination || '', fields.start_date || '', fields.end_date || '', fields.budget_pp || 0, fields.budget_excl_flights || 0, fields.notes || '');
+    if (fields.wishes) update('trips', id, { wishes: fields.wishes });
     const names = Array.isArray(body.participants) ? body.participants.map((n) => str(n, 60)).filter(Boolean).slice(0, 50) : [];
     const insP = db.prepare('INSERT INTO participants (trip_id, name) VALUES (?, ?)');
     for (const n of names) insP.run(id, n);
@@ -392,6 +404,99 @@ route('DELETE', '/api/trips/:id/checklist/:cid', (p) => {
   rowInTrip('checklist', p.id, p.cid);
   db.prepare('DELETE FROM checklist WHERE id = ?').run(p.cid);
   touch(p.id);
+  return fullTrip(p.id);
+});
+
+// ---------- AI ----------
+const aiBusy = new Set();
+async function withAi(tripId, key, fn) {
+  if (!ai.enabled()) throw new HttpError(503, 'AI staat niet aan op deze server (ANTHROPIC_API_KEY ontbreekt)');
+  const day = new Date().toISOString().slice(0, 10);
+  const used = db.prepare('SELECT count FROM ai_usage WHERE trip_id = ? AND day = ?').get(tripId, day)?.count || 0;
+  if (used >= AI_DAILY_LIMIT) throw new HttpError(429, `Daglimiet van ${AI_DAILY_LIMIT} AI-acties voor deze trip bereikt`);
+  const lock = tripId + ':' + key;
+  if (aiBusy.has(lock)) throw new HttpError(409, 'Hier is de AI al mee bezig, even geduld');
+  aiBusy.add(lock);
+  db.prepare('INSERT INTO ai_usage (trip_id, day, count) VALUES (?, ?, 1) ON CONFLICT(trip_id, day) DO UPDATE SET count = count + 1').run(tripId, day);
+  try { return await fn(); }
+  catch (e) { if (e instanceof ai.AiError) throw new HttpError(502, e.message); throw e; }
+  finally { aiBusy.delete(lock); }
+}
+function aiFields(r) {
+  return {
+    ai_summary: str(r.summary, 1000),
+    ai_pros: JSON.stringify((r.pros || []).map((x) => str(x, 300)).slice(0, 8)),
+    ai_cons: JSON.stringify((r.cons || []).map((x) => str(x, 300)).slice(0, 8)),
+    ai_facts: JSON.stringify(Object.fromEntries(Object.entries(r.facts || {}).map(([k, v]) => [k, str(v, 300)]))),
+    ai_price_note: str(r.price_note, 500),
+    ai_confidence: str(r.confidence, 10),
+    image_url: safeUrl(r.image_url || ''),
+    ai_updated_at: new Date().toISOString(),
+  };
+}
+
+route('POST', '/api/trips/:id/options/import', async (p, body) => {
+  const trip = fullTrip(p.id);
+  const url = safeUrl(body.url);
+  const text = str(body.text, 8000);
+  if (!url && !text) throw new HttpError(400, 'Plak een link of wat tekst');
+  const createdBy = body.created_by ? participantInTrip(p.id, body.created_by)?.id : null;
+  const r = await withAi(p.id, 'import:' + (url || text.slice(0, 40)), () => ai.extractOption(trip, url, text));
+  const f = {
+    title: str(r.title, 200) || host(url) || 'Nieuwe optie',
+    url,
+    location: str(r.location, 200),
+    kind: optionFields.kind(r.kind),
+    total_price: num(r.total_price) ?? 0,
+    max_persons: int(r.max_persons),
+    min_age: int(r.min_age),
+    notes: '',
+    status: 'idee',
+    ...aiFields(r),
+  };
+  const cols = ['trip_id', 'created_by', ...Object.keys(f)];
+  db.prepare(`INSERT INTO options (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(p.id, createdBy, ...Object.values(f));
+  log(p.id, body.who, `Optie toegevoegd met AI: ${f.title}`);
+  return fullTrip(p.id);
+});
+
+route('POST', '/api/trips/:id/options/:oid/analyze', async (p, body) => {
+  const row = rowInTrip('options', p.id, p.oid);
+  const trip = fullTrip(p.id);
+  const r = await withAi(p.id, 'opt:' + p.oid, () => ai.extractOption(trip, row.url, [row.title, row.location, row.notes].filter(Boolean).join('\n')));
+  const f = aiFields(r);
+  // vul alleen lege velden aan; handmatige invoer gaat voor
+  if (!row.location && r.location) f.location = str(r.location, 200);
+  if (!row.total_price && num(r.total_price)) f.total_price = num(r.total_price);
+  if (row.max_persons == null && int(r.max_persons) != null) f.max_persons = int(r.max_persons);
+  if (row.min_age == null && int(r.min_age) != null) f.min_age = int(r.min_age);
+  if (!f.image_url) delete f.image_url;
+  update('options', p.oid, f);
+  log(p.id, body.who, `AI-analyse bijgewerkt: ${row.title}`);
+  return fullTrip(p.id);
+});
+
+route('POST', '/api/trips/:id/compare', async (p, body) => {
+  const trip = fullTrip(p.id);
+  const ids = Array.isArray(body.option_ids) ? new Set(body.option_ids.map(Number)) : null;
+  const rows = db.prepare("SELECT * FROM options WHERE trip_id = ? AND status != 'afgevallen' ORDER BY id").all(p.id)
+    .filter((o) => !ids || ids.has(o.id));
+  if (rows.length < 2) throw new HttpError(400, 'Kies minstens twee opties om te vergelijken');
+  if (rows.length > 15) throw new HttpError(400, 'Maximaal 15 opties tegelijk vergelijken');
+  const votes = db.prepare('SELECT option_id, value FROM votes WHERE option_id IN (SELECT id FROM options WHERE trip_id = ?)').all(p.id);
+  for (const o of rows) {
+    o.up = votes.filter((v) => v.option_id === o.id && v.value > 0).length;
+    o.down = votes.filter((v) => v.option_id === o.id && v.value < 0).length;
+  }
+  const r = await withAi(p.id, 'compare', () => ai.compareOptions(trip, rows));
+  const valid = new Set(rows.map((o) => o.id));
+  r.ranking = (r.ranking || []).filter((x) => valid.has(x.option_id)).sort((a, b) => b.score - a.score);
+  r.best_for = (r.best_for || []).filter((x) => valid.has(x.option_id));
+  if (!valid.has(r.winner_option_id)) r.winner_option_id = r.ranking[0]?.option_id ?? null;
+  r.option_ids = rows.map((o) => o.id);
+  r.criteria = ai.CRITERIA;
+  db.prepare("UPDATE trips SET ai_comparison = ?, ai_compared_at = datetime('now') WHERE id = ?").run(JSON.stringify(r), p.id);
+  log(p.id, body.who, `AI-vergelijking gemaakt (${rows.length} opties)`);
   return fullTrip(p.id);
 });
 

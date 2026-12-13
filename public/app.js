@@ -18,7 +18,7 @@ const STATUSES = {
 };
 const KINDS = { accommodatie: '🏠 Verblijf', vlucht: '✈️ Vlucht', auto: '🚗 Auto', activiteit: '🏄 Activiteit', overig: '📦 Overig' };
 const TABS = [
-  ['overzicht', 'Overzicht'], ['opties', 'Opties'], ['budget', 'Budget'], ['checklist', 'Checklist'], ['groep', 'Groep'],
+  ['overzicht', 'Overzicht'], ['opties', 'Opties'], ['vergelijk', 'Vergelijken'], ['budget', 'Budget'], ['checklist', 'Checklist'], ['groep', 'Groep'],
 ];
 
 const state = { trip: null, tab: 'overzicht', filterKind: 'alle', sort: 'score', showAfgevallen: false, config: {} };
@@ -196,7 +196,8 @@ async function loadTrip(id) {
   const first = !state.trip || state.trip.id !== id;
   if (first) app.innerHTML = '<p class="muted center pad">Trip laden…</p>';
   try {
-    state.trip = await api('GET', '/api/trips/' + id);
+    const [trip, config] = await Promise.all([api('GET', '/api/trips/' + id), fetch('/api/config').then((r) => r.json()).catch(() => ({}))]);
+    state.trip = trip; state.config = config;
     store.addRecent(state.trip);
     const hashTab = location.hash.slice(1);
     if (TABS.some(([k]) => k === hashTab)) state.tab = hashTab;
@@ -251,7 +252,7 @@ function render() {
   ${!me && t.participants.length ? `<div class="banner">👋 Kies rechtsboven wie je bent, dan kun je stemmen en zie je wat jij moet regelen.</div>` : ''}
   ${!t.participants.length ? `<div class="banner">Voeg eerst de groep toe bij <a href="#groep" data-tab="groep">Groep</a>.</div>` : ''}
   <nav class="tabs" role="tablist">${TABS.map(([k, l]) => `<button role="tab" data-tab="${k}" class="${state.tab === k ? 'active' : ''}" aria-selected="${state.tab === k}">${l}${k === 'opties' ? ` <span class="pill">${t.options.length}</span>` : ''}</button>`).join('')}</nav>
-  <div id="tab">${({ overzicht: tabOverview, opties: tabOptions, budget: tabBudget, checklist: tabChecklist, groep: tabGroup })[state.tab](t, c, me, { n, daysTo })}</div>`;
+  <div id="tab">${({ overzicht: tabOverview, opties: tabOptions, vergelijk: tabCompare, budget: tabBudget, checklist: tabChecklist, groep: tabGroup })[state.tab](t, c, me, { n, daysTo })}</div>`;
   window.scrollTo(0, scroll);
   bindTrip();
 }
@@ -311,13 +312,13 @@ function tabOptions(t, c, me) {
   const hidden = c.options.filter((o) => o.status === 'afgevallen').length;
   return `
   <div class="toolbar">
-    <button class="btn primary" data-act="add-option">+ Optie toevoegen</button>
+    ${state.config.aiEnabled ? '<button class="btn primary" data-act="ai-import">✨ Link plakken</button><button class="btn" data-act="add-option">+ Handmatig</button>' : '<button class="btn primary" data-act="add-option">+ Optie toevoegen</button>'}
     <select id="filter-kind" aria-label="Soort"><option value="alle">Alle soorten</option>${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${state.filterKind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
     <select id="sort" aria-label="Sorteren"><option value="score" ${state.sort === 'score' ? 'selected' : ''}>Meeste stemmen</option><option value="prijs" ${state.sort === 'prijs' ? 'selected' : ''}>Goedkoopst p.p.</option><option value="status" ${state.sort === 'status' ? 'selected' : ''}>Status</option></select>
     ${hidden ? `<label class="small"><input type="checkbox" id="show-af" ${state.showAfgevallen ? 'checked' : ''}> toon afgevallen (${hidden})</label>` : ''}
   </div>
   ${list.length ? `<div class="options">${list.map((o) => optionCard(t, o, me)).join('')}</div>`
-    : `<div class="card center pad"><p class="muted">Nog geen opties. Plak een link van Booking, Airbnb, Skyscanner of waar dan ook.</p></div>`}`;
+    : `<div class="card center pad"><p class="muted">Nog geen opties. Plak een link van Booking, Airbnb, een park-website of waar dan ook${state.config.aiEnabled ? ', de AI vult de rest in' : ''}.</p></div>`}`;
 }
 function optionCard(t, o, me) {
   const myVote = me ? o.votes.find((v) => v.participant_id === me.id)?.value || 0 : 0;
@@ -325,7 +326,8 @@ function optionCard(t, o, me) {
   const downs = o.votes.filter((v) => v.value < 0).map((v) => pname(t, v.participant_id));
   const n = nights(o.check_in || t.start_date, o.check_out || t.end_date);
   return `
-  <article class="card option ${o.status === 'afgevallen' ? 'dim' : ''}">
+  <article class="card option ${o.status === 'afgevallen' ? 'dim' : ''}" id="opt-${o.id}">
+    ${o.image_url ? `<img class="opt-img" src="${esc(o.image_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ''}
     <div class="opt-top">
       <span class="kind">${KINDS[o.kind] || o.kind}</span>
       <select class="status-select ${STATUSES[o.status].cls}" data-status="${o.id}" aria-label="Status">${Object.entries(STATUSES).map(([k, s]) => `<option value="${k}" ${o.status === k ? 'selected' : ''}>${s.label}</option>`).join('')}</select>
@@ -342,6 +344,7 @@ function optionCard(t, o, me) {
     </div>
     ${o.warnings.map((w) => `<p class="warn">⚠️ ${esc(w)}</p>`).join('')}
     ${o.notes ? `<p class="prewrap notes">${esc(o.notes)}</p>` : ''}
+    ${aiBlock(o)}
     <div class="opt-bottom">
       <div class="votes">
         <button class="vote ${myVote > 0 ? 'on up' : ''}" data-vote="${o.id}" data-val="${myVote > 0 ? 0 : 1}" title="${esc(ups.join(', ') || 'Nog niemand')}" ${me ? '' : 'disabled'}>👍 ${ups.length}</button>
@@ -349,11 +352,98 @@ function optionCard(t, o, me) {
         <span class="voters muted">${esc(ups.join(', '))}</span>
       </div>
       <div>
+        ${state.config.aiEnabled ? `<button class="icon-btn" data-analyze="${o.id}" title="${o.ai_updated_at ? 'AI-analyse vernieuwen' : 'Laat AI deze optie analyseren'}" aria-label="AI-analyse">✨</button>` : ''}
         <button class="icon-btn" data-edit-option="${o.id}" title="Bewerken" aria-label="Bewerken">✎</button>
         <button class="icon-btn" data-del-option="${o.id}" title="Verwijderen" aria-label="Verwijderen">🗑</button>
       </div>
     </div>
   </article>`;
+}
+
+const FACT_LABELS = { unit: '🛏️ Indeling', pool: '🏊 Zwembad', beach: '🏖️ Strand', nightlife: '🍻 Uitgaan', activities: '🏄 Activiteiten', vibe: '✨ Sfeer', house_rules: '📋 Regels' };
+function aiBlock(o) {
+  if (!o.ai_updated_at) return '';
+  const facts = Object.entries(o.ai_facts || {}).filter(([, v]) => v && !/^onbekend$/i.test(v));
+  return `<div class="ai">
+    ${o.ai_summary ? `<p class="ai-sum">${esc(o.ai_summary)}</p>` : ''}
+    <div class="proscons">
+      ${o.ai_pros.length ? `<ul class="pros">${o.ai_pros.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      ${o.ai_cons.length ? `<ul class="cons">${o.ai_cons.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+    </div>
+    ${facts.length || o.ai_price_note ? `<details><summary>Details${o.ai_confidence ? ` <span class="muted">· zekerheid ${esc(o.ai_confidence)}</span>` : ''}</summary>
+      <dl class="facts-list">${facts.map(([k, v]) => `<dt>${FACT_LABELS[k] || esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}
+      ${o.ai_price_note ? `<dt>💶 Prijs</dt><dd>${esc(o.ai_price_note)}</dd>` : ''}</dl></details>` : ''}
+  </div>`;
+}
+
+function importForm() {
+  return `
+  <h2>✨ Optie toevoegen met AI</h2>
+  <p class="muted small">Plak een link van Booking, Airbnb, een vakantiepark of vlucht. De AI leest de pagina en vult de prijs, de max. personen, de leeftijdsregels en de sterke en zwakke punten voor jullie groep in.</p>
+  <div class="form">
+    <label>Link<input name="url" type="url" inputmode="url" placeholder="https://www.booking.com/hotel/…" autofocus></label>
+    <label>Extra info <small>(optioneel: prijs, de tekst van de pagina; handig als een site de AI blokkeert)</small>
+      <textarea name="text" rows="3" placeholder="Bijv. €1.640 voor 7 nachten, 2 slaapkamers, zwembad…"></textarea></label>
+    <p class="small muted">Tip: zet je data en 5 personen al in de Booking-link, dan klopt de prijs beter.</p>
+  </div>`;
+}
+
+// --- vergelijken
+const CRIT_DEFAULT = [['prijs', 'Prijs p.p.'], ['ruimte', 'Ruimte & indeling'], ['sfeer', 'Sfeer & jongeren'], ['activiteiten', 'Activiteiten & zwembad'], ['uitgaan', 'Uitgaan'], ['strand', 'Strand & surf'], ['regels', 'Regels & risico']];
+function tabCompare(t, c) {
+  const cmp = t.ai_comparison;
+  const active = c.options.filter((o) => o.status !== 'afgevallen');
+  const byId = Object.fromEntries(c.options.map((o) => [o.id, o]));
+  const stale = cmp && (active.some((o) => !cmp.option_ids.includes(o.id)) || active.some((o) => o.ai_updated_at && o.ai_updated_at > (t.ai_compared_at || '').replace(' ', 'T') + 'Z'));
+  const dots = (n) => `<span class="dots d${n}" title="${n}/5">${'●'.repeat(n)}${'○'.repeat(5 - n)}</span>`;
+  const label = (o) => `<a href="#opties" data-jump="${o.id}">${esc(o.title)}</a>`;
+  const aiPart = !state.config.aiEnabled
+    ? `<section class="card"><h2>AI-advies</h2><p class="muted">AI staat uit op deze server. Zet <code>ANTHROPIC_API_KEY</code> in de omgeving om opties automatisch te laten vergelijken.</p></section>`
+    : `<section class="card">
+      <div class="row-between"><h2>✨ AI-advies</h2>
+        <button class="btn primary" data-act="compare" ${active.length < 2 ? 'disabled' : ''}>${cmp ? 'Opnieuw vergelijken' : 'Vergelijk met AI'}</button></div>
+      ${active.length < 2 ? '<p class="muted">Zet minstens twee opties neer om te vergelijken.</p>' : ''}
+      ${cmp ? `
+        ${stale ? '<p class="warn">Er zijn opties bijgekomen of gewijzigd sinds deze vergelijking. Vergelijk opnieuw voor een actueel advies.</p>' : ''}
+        <div class="verdict">${cmp.winner_option_id && byId[cmp.winner_option_id] ? `<div class="winner">🏆 ${label(byId[cmp.winner_option_id])}</div>` : ''}<p>${esc(cmp.verdict)}</p></div>
+        ${cmp.best_for.length ? `<div class="chips">${cmp.best_for.filter((b) => byId[b.option_id]).map((b) => `<span class="chip"><strong>${esc(b.label)}:</strong> ${esc(byId[b.option_id].title)}</span>`).join('')}</div>` : ''}
+        <div class="table-wrap"><table class="matrix">
+          <thead><tr><th></th>${cmp.ranking.filter((r) => byId[r.option_id]).map((r, i) => `<th>${i === 0 ? '🥇 ' : i === 1 ? '🥈 ' : i === 2 ? '🥉 ' : ''}${label(byId[r.option_id])}</th>`).join('')}</tr></thead>
+          <tbody>
+            <tr class="score-row"><td>Totaal</td>${cmp.ranking.filter((r) => byId[r.option_id]).map((r) => `<td><strong>${Number(r.score).toFixed(1)}</strong>/10</td>`).join('')}</tr>
+            ${(cmp.criteria || CRIT_DEFAULT).map(([k, l]) => `<tr><td>${esc(l)}</td>${cmp.ranking.filter((r) => byId[r.option_id]).map((r) => `<td>${dots(Math.max(1, Math.min(5, r.scores[k] || 1)))}</td>`).join('')}</tr>`).join('')}
+            <tr><td>Waarom</td>${cmp.ranking.filter((r) => byId[r.option_id]).map((r) => `<td class="small">${esc(r.one_liner)}</td>`).join('')}</tr>
+          </tbody></table></div>
+        <div class="grid2 tight">
+          ${cmp.watch_outs.length ? `<div><h3>Check vóór het boeken</h3><ul class="bullets">${cmp.watch_outs.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+          ${cmp.questions.length ? `<div><h3>Samen beslissen</h3><ul class="bullets">${cmp.questions.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        </div>
+        <p class="muted small">Vergeleken ${timeAgo(t.ai_compared_at) === 'net' ? 'zojuist' : timeAgo(t.ai_compared_at) + ' geleden'}. AI kan zich vergissen: check prijzen en regels altijd op de site zelf.</p>` : ''}
+    </section>`;
+  return `
+  <section class="card wishes">
+    <form id="wishes-form" class="form">
+      <label>Wat vinden jullie belangrijk? <small>De AI gebruikt dit bij het beoordelen en vergelijken.</small>
+        <textarea name="wishes" rows="2" placeholder="Bijv. groot zwembad met andere jongeren, uitgaan op loopafstand, surfen, max €400 p.p., eigen huisje voor 5">${esc(t.wishes)}</textarea></label>
+      <div><button class="btn">Wensen opslaan</button></div>
+    </form>
+  </section>
+  ${aiPart}
+  <section class="card">
+    <h2>Naast elkaar</h2>
+    ${active.length ? `<div class="table-wrap"><table class="matrix plain">
+      <thead><tr><th></th>${active.map((o) => `<th>${label(o)}</th>`).join('')}</tr></thead>
+      <tbody>
+        <tr><td>Status</td>${active.map((o) => `<td><span class="badge ${STATUSES[o.status].cls}">${STATUSES[o.status].label}</span></td>`).join('')}</tr>
+        <tr><td>Plaats</td>${active.map((o) => `<td>${esc(o.location) || '—'}</td>`).join('')}</tr>
+        <tr><td>Prijs p.p.</td>${active.map((o) => `<td>${o.pp ? `<strong>${eur(o.pp)}</strong>` : '—'}</td>`).join('')}</tr>
+        <tr><td>Max. personen</td>${active.map((o) => `<td>${o.max_persons ?? '—'}</td>`).join('')}</tr>
+        <tr><td>Min. leeftijd</td>${active.map((o) => `<td>${o.min_age ?? '—'}</td>`).join('')}</tr>
+        <tr><td>Stemmen</td>${active.map((o) => `<td>👍 ${o.votes.filter((v) => v.value > 0).length} · 👎 ${o.votes.filter((v) => v.value < 0).length}</td>`).join('')}</tr>
+        ${Object.entries(FACT_LABELS).map(([k, l]) => active.some((o) => o.ai_facts?.[k]) ? `<tr><td>${l}</td>${active.map((o) => `<td class="small">${esc(o.ai_facts?.[k] || '—')}</td>`).join('')}</tr>` : '').join('')}
+        <tr><td>Let op</td>${active.map((o) => `<td class="small">${o.warnings.map((w) => `⚠️ ${esc(w)}`).join('<br>') || '—'}</td>`).join('')}</tr>
+      </tbody></table></div>` : '<p class="muted">Nog geen opties.</p>'}
+  </section>`;
 }
 
 function optionForm(o = {}) {
@@ -489,14 +579,20 @@ function tabGroup(t) {
 }
 
 // ---------- modal ----------
-function openModal(html, onSubmit) {
+function openModal(html, onSubmit, opts = {}) {
   const dlg = $('#modal'), form = $('#modal-form');
-  form.innerHTML = html + `<div class="modal-actions"><button value="cancel" formnovalidate class="btn">Annuleren</button><button value="ok" class="btn primary">Opslaan</button></div>`;
+  form.innerHTML = html + `<div class="modal-actions"><button value="cancel" formnovalidate class="btn">Annuleren</button><button value="ok" class="btn primary">${opts.okText || 'Opslaan'}</button></div>`;
   form.onsubmit = async (e) => {
-    if (e.submitter?.value !== 'ok') return;
+    if (e.submitter?.value !== 'ok') { if (form.dataset.busy) e.preventDefault(); return; }
     e.preventDefault();
+    if (form.dataset.busy) return;
+    form.dataset.busy = '1';
+    const btn = form.querySelector('button[value=ok]'); const label = btn.textContent;
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> ' + (opts.busyText || 'Bezig…');
     try { await onSubmit(form); dlg.close(); } catch { /* toast al getoond */ }
+    finally { delete form.dataset.busy; btn.disabled = false; btn.textContent = label; }
   };
+  dlg.oncancel = (e) => { if (form.dataset.busy) e.preventDefault(); };
   dlg.showModal();
   form.querySelector('input,select,textarea')?.focus();
 }
@@ -517,6 +613,20 @@ function bindTrip() {
   $('#share2')?.addEventListener('click', share);
 
   // opties
+  on('[data-act="ai-import"]', 'click', () => openModal(importForm(), (f) => {
+    const d = Object.fromEntries(new FormData(f));
+    return mutate('POST', '/options/import', { ...d, created_by: meId }).then(() => toast('Optie toegevoegd en geanalyseerd ✨'));
+  }, { okText: '✨ Lees uit', busyText: 'AI leest de pagina… (±30-60 sec)' }));
+  on('[data-analyze]', 'click', async (el) => {
+    el.disabled = true; el.innerHTML = '<span class="spinner"></span>'; toast('AI analyseert deze optie… (±30-60 sec)');
+    try { await mutate('POST', `/options/${el.dataset.analyze}/analyze`, {}); toast('Analyse bijgewerkt ✨'); } catch { el.disabled = false; el.textContent = '✨'; }
+  });
+  on('[data-act="compare"]', 'click', async (el) => {
+    el.disabled = true; el.innerHTML = '<span class="spinner"></span> AI vergelijkt… (±1 min)';
+    try { await mutate('POST', '/compare', {}); toast('Vergelijking klaar 🏆'); } catch { el.disabled = false; el.textContent = 'Vergelijk met AI'; }
+  });
+  on('#wishes-form', 'submit', (el, e) => { e.preventDefault(); mutate('PATCH', '', { wishes: el.wishes.value }).then(() => toast('Wensen opgeslagen')); });
+  on('[data-jump]', 'click', (el, e) => { e.preventDefault(); state.tab = 'opties'; history.replaceState({}, '', '#opties'); render(); document.getElementById('opt-' + el.dataset.jump)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
   on('[data-act="add-option"]', 'click', () => openModal(optionForm(), (f) => mutate('POST', '/options', { ...Object.fromEntries(new FormData(f)), created_by: meId }).then(() => toast('Optie toegevoegd'))));
   on('[data-edit-option]', 'click', (el) => { const o = t.options.find((x) => x.id === +el.dataset.editOption); openModal(optionForm(o), (f) => mutate('PATCH', '/options/' + o.id, Object.fromEntries(new FormData(f)))); });
   on('[data-del-option]', 'click', (el) => { const o = t.options.find((x) => x.id === +el.dataset.delOption); if (confirm(`"${o.title}" verwijderen?`)) mutate('DELETE', '/options/' + o.id); });
